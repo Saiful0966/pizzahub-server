@@ -1,13 +1,15 @@
 
-
 import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
 import Stripe from 'stripe';
+import jwt from 'jsonwebtoken';
 
 const app = express();
 const port = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET || 'pizzahub_dev_jwt_secret';
+
 const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY)
   : null;
@@ -39,15 +41,102 @@ const ordersCollection = db.collection('orders');
 const favoritesCollection = db.collection('favorites');
 const transactionsCollection = db.collection('transactions');
 
-// Health check route
+// ================= JWT MIDDLEWARES =================
+
+function signJwtToken(payload) {
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+}
+
+function verifyToken(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+
+  if (!token) {
+    return res.status(401).send({
+      success: false,
+      message: 'Unauthorized: JWT token is missing',
+    });
+  }
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch (err) {
+    return res.status(401).send({
+      success: false,
+      message: 'Unauthorized: Invalid or expired JWT token',
+    });
+  }
+}
+
+function verifyAdmin(req, res, next) {
+  const role = String(req.user?.role || '').toLowerCase();
+  if (role !== 'admin') {
+    return res.status(403).send({
+      success: false,
+      message: 'Forbidden: Admin access required',
+    });
+  }
+  next();
+}
+
+function verifyVendorOrAdmin(req, res, next) {
+  const role = String(req.user?.role || '').toLowerCase();
+  if (!['vendor', 'admin'].includes(role)) {
+    return res.status(403).send({
+      success: false,
+      message: 'Forbidden: Vendor or Admin access required',
+    });
+  }
+  next();
+}
+
+// Health check route Public
 app.get('/', (req, res) => {
   res.send('PizzaHub Server is running!');
 });
 
-// ----------------- USERS API 
+// Issue JWT token after user login / session sync
+app.post('/jwt', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email) {
+      return res.status(400).send({
+        success: false,
+        message: 'Email is required',
+      });
+    }
 
-// GET all users
-app.get('/users', async (req, res) => {
+    const dbUser = await usersCollection.findOne({ email });
+    const role = String(dbUser?.role || 'customer').toLowerCase();
+
+    const token = signJwtToken({
+      id: dbUser?._id ? String(dbUser._id) : null,
+      email,
+      role,
+    });
+
+    res.send({
+      success: true,
+      token,
+      role,
+    });
+  } catch (err) {
+    console.error('JWT sign error:', err);
+    res.status(500).send({
+      success: false,
+      message: 'Failed to generate JWT token',
+    });
+  }
+});
+
+// ================= USERS API (JWT Protected) =================
+
+// GET all users Logged-in user / Admin
+app.get('/users', verifyToken, async (req, res) => {
   try {
     const cursor = usersCollection.find({});
     const result = await cursor.toArray();
@@ -59,10 +148,12 @@ app.get('/users', async (req, res) => {
 });
 
 // PATCH user profile by email upsert
-app.patch('/users', async (req, res) => {
+app.patch('/users', verifyToken, async (req, res) => {
   try {
     const { email, name, phone, address, image } = req.body || {};
-    const normalizedEmail = email ? String(email).trim().toLowerCase() : '';
+    const normalizedEmail = email
+      ? String(email).trim().toLowerCase()
+      : String(req.user?.email || '').trim().toLowerCase();
 
     if (!normalizedEmail) {
       return res.status(400).send({
@@ -101,8 +192,8 @@ app.patch('/users', async (req, res) => {
   }
 });
 
-// PATCH user role or profile fields by user ID
-app.patch('/users/:id', async (req, res) => {
+// PATCH user role or profile fields by user ID Admin only
+app.patch('/users/:id', verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -147,8 +238,8 @@ app.patch('/users/:id', async (req, res) => {
   }
 });
 
-// DELETE user by ID
-app.delete('/users/:id', async (req, res) => {
+// DELETE user by ID Admin only
+app.delete('/users/:id', verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -173,9 +264,9 @@ app.delete('/users/:id', async (req, res) => {
   }
 });
 
-// ----------------- MENU ITEMS API 
+// ================= MENU ITEMS API =================
 
-// GET all menu items
+// GET all menu items Public - Home & Browse Menu
 app.get('/menuitems', async (req, res) => {
   try {
     const cursor = menuCollection.find({});
@@ -189,15 +280,16 @@ app.get('/menuitems', async (req, res) => {
   }
 });
 
-// POST a new menu item max 5 free items unless subscription is active/approved by admin
-app.post('/menuitems', async (req, res) => {
+// POST a new menu item Vendor / Admin + JWT
+app.post('/menuitems', verifyToken, verifyVendorOrAdmin, async (req, res) => {
   try {
     const menuItem = req.body || {};
-    const vendorEmail = String(menuItem.vendorEmail || '')
+    const vendorEmail = String(
+      menuItem.vendorEmail || req.user?.email || ''
+    )
       .trim()
       .toLowerCase();
 
-    // Check if vendor has an active or approved paid subscription
     const vendorUser = vendorEmail
       ? await usersCollection.findOne({ email: vendorEmail })
       : await usersCollection.findOne({
@@ -227,7 +319,6 @@ app.post('/menuitems', async (req, res) => {
       .trim()
       .toLowerCase();
 
-    // Free plan allows up to 5 items; premium allows 15; business allows unlimited
     const maxAllowed = !hasPaidPlan
       ? 5
       : plan === 'business'
@@ -267,7 +358,7 @@ app.post('/menuitems', async (req, res) => {
   }
 });
 
-// GET a single menu item by ID
+// GET a single menu item by ID Public - Menu Details page
 app.get('/menuitems/:id', async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) {
@@ -285,8 +376,8 @@ app.get('/menuitems/:id', async (req, res) => {
   }
 });
 
-// PATCH menu item edit fields or update approval status by ID
-app.patch('/menuitems/:id', async (req, res) => {
+// PATCH menu item Vendor / Admin + JWT
+app.patch('/menuitems/:id', verifyToken, verifyVendorOrAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -362,8 +453,8 @@ app.patch('/menuitems/:id', async (req, res) => {
   }
 });
 
-// DELETE menu item by ID
-app.delete('/menuitems/:id', async (req, res) => {
+// DELETE menu item by ID Vendor / Admin + JWT
+app.delete('/menuitems/:id', verifyToken, verifyVendorOrAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -388,7 +479,7 @@ app.delete('/menuitems/:id', async (req, res) => {
   }
 });
 
-// GET upcoming/latest approved menu items top 6 items
+// GET upcoming/latest approved menu items top 6 items Public - Home
 app.get('/upcoming-menuitems', async (req, res) => {
   try {
     const limitParam = Number(req.query.limit);
@@ -412,10 +503,10 @@ app.get('/upcoming-menuitems', async (req, res) => {
   }
 });
 
-// -----------------ORDERS API 
+// ================= ORDERS API JWT Protected =================
 
-// GET orders filtered by customer email if role is customer
-app.get('/orders', async (req, res) => {
+// GET orders (JWT)
+app.get('/orders', verifyToken, async (req, res) => {
   try {
     const { role, email } = req.query;
     const query = {};
@@ -438,11 +529,11 @@ app.get('/orders', async (req, res) => {
   }
 });
 
-// POST a new customer order
-app.post('/orders', async (req, res) => {
+// POST a new customer order + JWT
+app.post('/orders', verifyToken, async (req, res) => {
   try {
     const order = req.body;
-    const role = String(order.customerRole || order.role || 'customer')
+    const role = String(order.customerRole || order.role || req.user?.role || 'customer')
       .trim()
       .toLowerCase();
 
@@ -453,12 +544,14 @@ app.post('/orders', async (req, res) => {
       });
     }
 
+    const cleanEmail = order.customerEmail
+      ? String(order.customerEmail).trim().toLowerCase()
+      : req.user?.email || null;
+
     const result = await ordersCollection.insertOne({
       ...order,
       customerRole: role,
-      customerEmail: order.customerEmail
-        ? String(order.customerEmail).trim().toLowerCase()
-        : null,
+      customerEmail: cleanEmail,
       totalAmount: Number(order.totalAmount || 0),
       status: order.status || 'pending',
       createdAt: new Date(),
@@ -477,8 +570,8 @@ app.post('/orders', async (req, res) => {
   }
 });
 
-// PATCH order status by ID
-app.patch('/orders/:id/status', async (req, res) => {
+// PATCH order status by ID Vendor / Admin + JWT
+app.patch('/orders/:id/status', verifyToken, verifyVendorOrAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -518,14 +611,13 @@ app.patch('/orders/:id/status', async (req, res) => {
   }
 });
 
-//----------------- FAVORITES API 
+// ================= FAVORITES API JWT Protected =================
 
-// GET favorites by user email or all if no email provided
-app.get('/favorites', async (req, res) => {
+app.get('/favorites', verifyToken, async (req, res) => {
   try {
     const email = req.query.email
       ? String(req.query.email).trim().toLowerCase()
-      : '';
+      : String(req.user?.email || '').trim().toLowerCase();
 
     const query = email ? { userEmail: email } : {};
     const result = await favoritesCollection
@@ -542,13 +634,14 @@ app.get('/favorites', async (req, res) => {
   }
 });
 
-// POST item to favorites
-app.post('/favorites', async (req, res) => {
+app.post('/favorites', verifyToken, async (req, res) => {
   try {
     const body = req.body || {};
     const userEmail =
-      body.userEmail || body.email
-        ? String(body.userEmail || body.email).trim().toLowerCase()
+      body.userEmail || body.email || req.user?.email
+        ? String(body.userEmail || body.email || req.user?.email)
+            .trim()
+            .toLowerCase()
         : '';
 
     const itemId = String(
@@ -608,13 +701,12 @@ app.post('/favorites', async (req, res) => {
   }
 });
 
-// DELETE a single favorite item
-app.delete('/favorites/:id', async (req, res) => {
+app.delete('/favorites/:id', verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
     const email = req.query.email
       ? String(req.query.email).trim().toLowerCase()
-      : '';
+      : String(req.user?.email || '').trim().toLowerCase();
 
     const idConditions = [{ itemId: id }, { id }];
     if (ObjectId.isValid(id)) {
@@ -646,12 +738,11 @@ app.delete('/favorites/:id', async (req, res) => {
   }
 });
 
-// DELETE all favorites for a user or all
-app.delete('/favorites', async (req, res) => {
+app.delete('/favorites', verifyToken, async (req, res) => {
   try {
     const email = req.query.email
       ? String(req.query.email).trim().toLowerCase()
-      : '';
+      : String(req.user?.email || '').trim().toLowerCase();
 
     const query = email ? { userEmail: email } : {};
     const result = await favoritesCollection.deleteMany(query);
@@ -669,12 +760,10 @@ app.delete('/favorites', async (req, res) => {
   }
 });
 
-// ----------------- STRIPE ORDER CHECKOUT & VERIFY 
+// --------------- STRIPE ORDER CHECKOUT & VERIFY JWT ----------
 
-// POST create Stripe checkout session for customer order
-app.post('/create-order-checkout', async (req, res) => {
+app.post('/create-order-checkout', verifyToken, async (req, res) => {
   try {
-    // Ensure Stripe secret key is configured
     if (!stripe) {
       return res.status(500).send({
         message: 'STRIPE_SECRET_KEY is missing in backend .env',
@@ -682,7 +771,9 @@ app.post('/create-order-checkout', async (req, res) => {
     }
 
     const { customerEmail, customerName, items, totalAmount } = req.body || {};
-    const cleanEmail = String(customerEmail || '').trim().toLowerCase();
+    const cleanEmail = String(customerEmail || req.user?.email || '')
+      .trim()
+      .toLowerCase();
 
     if (!cleanEmail) {
       return res.status(400).send({ message: 'Customer email is required' });
@@ -692,12 +783,11 @@ app.post('/create-order-checkout', async (req, res) => {
       return res.status(400).send({ message: 'Cart items are required' });
     }
 
-    const clientUrl = (process.env.CLIENT_URL || 'http://localhost:3000').replace(
+    const clientUrl = (process.env.CLIENT_URL).replace(
       /\/+$/,
       ''
     );
 
-    // Convert cart items into Stripe line items minimum 50 cents per item
     const lineItems = items.map((item) => ({
       price_data: {
         currency: 'usd',
@@ -718,9 +808,7 @@ app.post('/create-order-checkout', async (req, res) => {
         customerName: customerName || 'Customer',
         totalAmount: String(totalAmount || 0),
       },
-      // Redirect to the separate /checkout/success page after successful payment.
       success_url: `${clientUrl}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
-      // Redirect to the separate /checkout/cancel page when the payment is canceled.
       cancel_url: `${clientUrl}/checkout/cancel`,
     });
 
@@ -733,10 +821,8 @@ app.post('/create-order-checkout', async (req, res) => {
   }
 });
 
-// POST verify customer order Stripe payment & save order in MongoDB
-app.post('/verify-order-payment', async (req, res) => {
+app.post('/verify-order-payment', verifyToken, async (req, res) => {
   try {
-    // Ensure Stripe secret key is configured
     if (!stripe) {
       return res.status(500).send({
         message: 'STRIPE_SECRET_KEY is missing in backend .env',
@@ -750,7 +836,6 @@ app.post('/verify-order-payment', async (req, res) => {
         .send({ message: 'sessionId and orderData are required' });
     }
 
-    // Retrieve checkout session from Stripe and verify payment status
     const checkoutSession = await stripe.checkout.sessions.retrieve(sessionId);
 
     if (checkoutSession.payment_status !== 'paid') {
@@ -759,7 +844,6 @@ app.post('/verify-order-payment', async (req, res) => {
         .send({ success: false, message: 'Payment not completed' });
     }
 
-    // Prevent duplicate order insertion on page reload
     const existingOrder = await ordersCollection.findOne({
       stripeSessionId: sessionId,
     });
@@ -776,12 +860,11 @@ app.post('/verify-order-payment', async (req, res) => {
 
     const cleanEmail = orderData.customerEmail
       ? String(orderData.customerEmail).trim().toLowerCase()
-      : null;
+      : req.user?.email || null;
 
     const txId = checkoutSession.payment_intent || sessionId;
     const paidTotal = Number(orderData.totalAmount || 0);
 
-    // Save paid order into orders collection
     const result = await ordersCollection.insertOne({
       ...orderData,
       customerRole: 'customer',
@@ -795,7 +878,6 @@ app.post('/verify-order-payment', async (req, res) => {
       createdAt: new Date(),
     });
 
-    // Save the payment record so vendors or admins can verify payments from the transactions collection.
     await transactionsCollection.insertOne({
       type: 'customer_order',
       orderId: result.insertedId,
@@ -810,7 +892,6 @@ app.post('/verify-order-payment', async (req, res) => {
       createdAt: new Date(),
     });
 
-    // Mark customer as premium customer after successful Stripe payment
     if (cleanEmail) {
       await usersCollection.updateOne(
         { email: cleanEmail },
@@ -836,12 +917,10 @@ app.post('/verify-order-payment', async (req, res) => {
   }
 });
 
-// ----------------- STRIPE SUBSCRIPTION & TRANSACTIONS 
+// --------------- STRIPE SUBSCRIPTION & TRANSACTIONS JWT ----------
 
-// POST create Stripe checkout session for vendor subscription
-app.post('/create-subscription-checkout', async (req, res) => {
+app.post('/create-subscription-checkout', verifyToken, async (req, res) => {
   try {
-    // Ensure Stripe secret key is configured
     if (!stripe) {
       return res.status(500).send({
         message: 'STRIPE_SECRET_KEY is missing in backend .env',
@@ -849,7 +928,9 @@ app.post('/create-subscription-checkout', async (req, res) => {
     }
 
     const { email, name, plan, amountCents } = req.body || {};
-    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanEmail = String(email || req.user?.email || '')
+      .trim()
+      .toLowerCase();
 
     if (!cleanEmail) {
       return res.status(400).send({ message: 'Vendor email is required' });
@@ -867,7 +948,7 @@ app.post('/create-subscription-checkout', async (req, res) => {
         ? 2700
         : 1900;
 
-    const clientUrl = (process.env.CLIENT_URL || 'http://localhost:3000').replace(
+    const clientUrl = (process.env.CLIENT_URL).replace(
       /\/+$/,
       ''
     );
@@ -907,10 +988,8 @@ app.post('/create-subscription-checkout', async (req, res) => {
   }
 });
 
-// POST verify Stripe session & save transaction record
-app.post('/verify-subscription-session', async (req, res) => {
+app.post('/verify-subscription-session', verifyToken, async (req, res) => {
   try {
-    // Ensure Stripe secret key is configured
     if (!stripe) {
       return res.status(500).send({
         message: 'STRIPE_SECRET_KEY is missing in backend .env',
@@ -928,6 +1007,7 @@ app.post('/verify-subscription-session', async (req, res) => {
       const vendorEmail = String(
         checkoutSession.metadata?.vendorEmail ||
           checkoutSession.customer_email ||
+          req.user?.email ||
           ''
       )
         .trim()
@@ -984,8 +1064,8 @@ app.post('/verify-subscription-session', async (req, res) => {
   }
 });
 
-// GET all vendor subscription transactions
-app.get('/transactions', async (req, res) => {
+// GET all transactions JWT
+app.get('/transactions', verifyToken, async (req, res) => {
   try {
     const cursor = transactionsCollection.find({}).sort({ createdAt: -1, _id: -1 });
     const result = await cursor.toArray();
@@ -996,8 +1076,8 @@ app.get('/transactions', async (req, res) => {
   }
 });
 
-// PATCH transaction status (Approve / Reject) and activate vendor plan if approved
-app.patch('/transactions/:id/status', async (req, res) => {
+// PATCH transaction status Admin + JWT
+app.patch('/transactions/:id/status', verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
