@@ -1136,3 +1136,7 @@ app.patch('/transactions/:id/status', verifyToken, verifyAdmin, async (req, res)
 app.listen(port, () => {
   console.log(`PizzaHub server running on port ${port}`);
 });
+
+
+
+export default app;
